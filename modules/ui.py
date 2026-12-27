@@ -77,9 +77,14 @@ from modules.utilities import (
     is_video,
 )
 from modules import imread_unicode
+from modules.syphon_output import SyphonOutput
 from modules.video_capture import CameraIndex, VideoCapturer, get_windows_cameras
 
 import json
+
+
+# One Syphon server for the app's lifetime, so OBS keeps its source across Live restarts.
+_SYPHON_OUTPUT = SyphonOutput() if platform.system() == "Darwin" else None
 
 
 # ─── constants ────────────────────────────────────────────────────────────
@@ -291,6 +296,10 @@ def render_video_preview(
 # ─── persistence ─────────────────────────────────────────────────────────
 
 
+# Camera picked for the last Live session, restored on the next launch.
+_SAVED_CAMERA_NAME: Optional[str] = None
+
+
 def save_switch_states():
     state = {
         "keep_fps": modules.globals.keep_fps,
@@ -309,9 +318,12 @@ def save_switch_states():
         "mouth_mask": modules.globals.mouth_mask,
         "show_mouth_mask_box": modules.globals.show_mouth_mask_box,
         "mouth_mask_size": modules.globals.mouth_mask_size,
+        "sharpness": modules.globals.sharpness,
         "forehead_height": modules.globals.forehead_height,
         "capture_resolution": list(modules.globals.capture_resolution),
         "det_size": modules.globals.det_size,
+        "source_path": modules.globals.source_path,
+        "camera_name": _SAVED_CAMERA_NAME,
     }
     try:
         with open("switch_states.json", "w") as f:
@@ -321,6 +333,7 @@ def save_switch_states():
 
 
 def load_switch_states():
+    global _SAVED_CAMERA_NAME
     try:
         with open("switch_states.json", "r") as f:
             state = json.load(f)
@@ -337,11 +350,10 @@ def load_switch_states():
         modules.globals.fp_ui = state.get("fp_ui", {"face_enhancer": False})
         modules.globals.show_fps = state.get("show_fps", False)
         modules.globals.live_async_swap = state.get("live_async_swap", False)
-        # Mouth mask always starts disabled (slider at 0) on launch,
-        # regardless of the persisted value — enable it explicitly each session.
-        modules.globals.mouth_mask_size = 0.0
-        modules.globals.mouth_mask = False
+        modules.globals.mouth_mask_size = float(state.get("mouth_mask_size", 0.0))
+        modules.globals.mouth_mask = modules.globals.mouth_mask_size > 0
         modules.globals.show_mouth_mask_box = False
+        modules.globals.sharpness = float(state.get("sharpness", 0.0))
         height = state.get("forehead_height", 1.0)
         modules.globals.forehead_height = (
             float(height) if type(height) in (int, float) and 0 <= height <= 1 else 1.0
@@ -358,6 +370,10 @@ def load_switch_states():
                 pass
         if state.get("det_size") in (160, 320, 640):
             modules.globals.det_size = int(state["det_size"])
+        saved_source = state.get("source_path")
+        if not modules.globals.source_path and saved_source and os.path.isfile(saved_source):
+            modules.globals.source_path = saved_source
+        _SAVED_CAMERA_NAME = state.get("camera_name")
     except FileNotFoundError:
         pass
     except (OSError, json.JSONDecodeError):
@@ -538,6 +554,7 @@ class MainWindow(QMainWindow):
     def __init__(self, start_cb: Callable, destroy_cb: Callable):
         super().__init__()
         load_switch_states()
+        self._live_loading = False
         self._start_cb = start_cb
         self._destroy_cb = destroy_cb
 
@@ -574,6 +591,16 @@ class MainWindow(QMainWindow):
         self.btn_destroy.setToolTip(_("Stop processing and close the application"))
         self.btn_destroy.clicked.connect(self.close)
         self.statusBar().addPermanentWidget(self.btn_destroy)
+        self._restore_last_session()
+
+    def _restore_last_session(self) -> None:
+        if modules.globals.source_path:
+            self._load_source(modules.globals.source_path)
+        if _SAVED_CAMERA_NAME:
+            self.cb_camera.setCurrentText(_SAVED_CAMERA_NAME)
+        # Set by start.command: jump straight into Live with the saved face/camera.
+        if os.environ.get("DLC_AUTO_LIVE") == "1" and modules.globals.source_path:
+            QTimer.singleShot(500, self._on_live)
 
     def _build_image_row(self) -> QHBoxLayout:
         row = QHBoxLayout()
@@ -726,7 +753,7 @@ class MainWindow(QMainWindow):
         card = QGroupBox(_("Face Masking"))
         layout = QVBoxLayout(card)
         self.s_mouth = self._add_slider(
-            layout, "Mouth Mask", 100, 0, self._on_mouth_mask_change,
+            layout, "Mouth Mask", 100, round(modules.globals.mouth_mask_size), self._on_mouth_mask_change,
             "0 = use swapped mouth, 100 = expose original mouth to chin area",
         )
         self.s_mouth.sliderPressed.connect(self._on_mouth_mask_pressed)
@@ -910,6 +937,7 @@ class MainWindow(QMainWindow):
         if _PREVIEW is not None:
             _PREVIEW.hide()
         modules.globals.source_path = path
+        save_switch_states()
         _RECENT_SOURCE_DIR = os.path.dirname(path)
         self.source_label.setPixmap(pixmap)
 
@@ -1021,6 +1049,7 @@ class MainWindow(QMainWindow):
 
     def _on_sharpness_change(self, value: float) -> None:
         modules.globals.sharpness = value
+        save_switch_states()
         update_status(f"Sharpness set to {value:.1f}")
 
     def _on_forehead_change(self, percent: int) -> None:
@@ -1044,6 +1073,7 @@ class MainWindow(QMainWindow):
 
     def _on_mouth_mask_released(self) -> None:
         modules.globals.show_mouth_mask_box = False
+        save_switch_states()
         self._schedule_preview()
 
     def _on_start(self) -> None:
@@ -1097,11 +1127,14 @@ class MainWindow(QMainWindow):
             _PREVIEW.show()
 
     def _on_live(self) -> None:
+        global _SAVED_CAMERA_NAME
         idx = self.cb_camera.currentIndex()
         if idx < 0 or idx >= len(self._camera_indices):
             update_status("No camera available")
             return
         camera_index = self._camera_indices[idx]
+        _SAVED_CAMERA_NAME = self.cb_camera.currentText()
+        save_switch_states()
         if _LIVE_MAPPER is not None and _LIVE_MAPPER.isVisible():
             update_status("Source x Target Mapper is already open.")
             _LIVE_MAPPER.raise_()
@@ -1112,8 +1145,19 @@ class MainWindow(QMainWindow):
                 return
             from modules.face_analyser import get_face_analyser
             from modules.processors.frame.face_swapper import get_face_swapper
-            get_face_analyser()
-            get_face_swapper()
+            # Model loading calls update_status(), which pumps Qt events. A second
+            # Live click (or the auto-Live timer) arriving then would re-enter
+            # get_face_swapper() and deadlock on its non-reentrant lock.
+            if self._live_loading:
+                return
+            self._live_loading = True
+            self.btn_live.setEnabled(False)
+            try:
+                get_face_analyser()
+                get_face_swapper()
+            finally:
+                self._live_loading = False
+                self.btn_live.setEnabled(True)
             _open_webcam_preview(camera_index)
         else:
             modules.globals.source_target_map = []
@@ -1498,6 +1542,8 @@ class WebcamPreviewWindow(QWidget):
             bgr_frame = self._processed_queue.get_nowait()
         except queue.Empty:
             return
+        if _SYPHON_OUTPUT is not None:
+            _SYPHON_OUTPUT.publish(bgr_frame)
         bgr_frame = fit_image_to_size(bgr_frame, self.width(), self.height())
         self._image_label.setPixmap(_bgr_to_qpixmap(bgr_frame))
 

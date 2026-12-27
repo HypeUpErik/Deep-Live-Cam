@@ -1,0 +1,5 @@
+syphon-python==0.2.0
+pyobjc-framework-avfoundation~=12.2.2
+pyobjc-framework-coreaudio~=12.2.2
+pyobjc-framework-coremedia~=12.2.2
+pyobjc-framework-quartz~=12.2.2

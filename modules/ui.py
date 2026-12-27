@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 import platform
 import queue
+import signal
 import sys
 import tempfile
 import threading
@@ -1856,6 +1857,26 @@ class _Window:
         self._app.exec()
 
 
+def _retire_syphon_on_signal(parent: QObject) -> None:
+    """Tell OBS the stream is over before toggle.sh (or a closed terminal) kills us.
+
+    Without this OBS stays bound to the dead server, shows its last frame, and
+    ignores the server announced by the next launch.
+    """
+
+    def _on_signal(signum, _frame):
+        _SYPHON_OUTPUT.stop()
+        signal.signal(signum, signal.SIG_DFL)
+        os.kill(os.getpid(), signum)
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGHUP, _on_signal)
+    # Python only runs signal handlers between bytecodes; an idle Qt loop runs none.
+    heartbeat = QTimer(parent)
+    heartbeat.timeout.connect(lambda: None)
+    heartbeat.start(200)
+
+
 def init(
     start: Callable[[], None], destroy: Callable[[], None], lang: str
 ) -> _Window:
@@ -1875,6 +1896,8 @@ def init(
         # the interpreter down without unwinding Qt. Destroying a running QThread
         # is fatal in Qt, so stop the live-preview workers before that happens.
         _close_live_windows()
+        if _SYPHON_OUTPUT is not None and kwargs.get("to_quit", True):
+            _SYPHON_OUTPUT.stop()
         return destroy(*args, **kwargs)
 
     _MAIN = MainWindow(start, _destroy_with_cleanup)
@@ -1882,5 +1905,8 @@ def init(
 
     # Route status updates onto the UI thread regardless of caller.
     _BRIDGE.statusChanged.connect(_MAIN.set_status)
+
+    if _SYPHON_OUTPUT is not None:
+        _retire_syphon_on_signal(_MAIN)
 
     return _Window(_APP, _MAIN)

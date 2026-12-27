@@ -44,6 +44,8 @@ class SyphonOutput:
             self._disabled = True
 
     def stop(self) -> None:
+        """Retire the server for good: a late frame must not announce a new one."""
+        self._disabled = True
         if self._server is not None:
             try:
                 self._server.stop()
